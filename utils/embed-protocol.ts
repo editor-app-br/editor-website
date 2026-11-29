@@ -3,7 +3,7 @@
  * Host exchanges document bytes and JSON commands only (AGPL isolation).
  */
 
-export const EMBED_PROTOCOL_VERSION = "1.1.0";
+export const EMBED_PROTOCOL_VERSION = "1.2.0";
 
 export type EmbedDocumentType =
   | "docx"
@@ -42,6 +42,16 @@ export type HostToEditorMessage =
       variant?: EmbedVariant;
       hideChrome?: boolean;
       plugins?: EmbedPluginMode;
+      /**
+       * Optional co-editing session for a Word document (since 1.2.0). The host gets it from
+       * the workspace relay endpoint; the editor ignores it for other document types.
+       */
+      coedit?: {
+        origin: string;
+        path: string;
+        docid: string;
+        token: string;
+      };
     }
   | {
       type: "compare";

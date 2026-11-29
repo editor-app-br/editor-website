@@ -1,5 +1,6 @@
 import { converter } from "./x2t";
 import { MockSocket } from "./socket";
+import { CoeditRelay, CoeditSession, RELAY_COMMANDS, isCoeditSession } from "./coedit";
 import { User, Participant, AscSaveTypes, AvsFileType, ServerOptions } from "./types";
 import { emptyDocx, emptyPdf, emptyPptx, emptyXlsx } from "./empty";
 import { getDocumentType, getFileExt } from "./utils";
@@ -108,6 +109,13 @@ export class EditorServer {
 
   private options: ServerOptions = {};
 
+  /** Set for a Word document opened with a co-editing session; sdkjs commands go to the relay. */
+  private coedit: CoeditSession | null = null;
+  private relay: CoeditRelay | null = null;
+  /** True once documentOpen was sent to sdkjs; relay messages are held until then. */
+  private relayOpened = false;
+  private relayBuffer: unknown[] = [];
+
   constructor(options: ServerOptions = {}) {
     this.options = options;
     this.send = this.send.bind(this);
@@ -117,11 +125,13 @@ export class EditorServer {
 
   async open(
     file: File,
-    { fileType, fileName }: { fileType?: string; fileName?: string } = {},
+    { fileType, fileName, coedit }: { fileType?: string; fileName?: string; coedit?: unknown } = {},
   ) {
     const title = fileName || file.name;
     this.fileType = fileType || getFileExt(file.name) || "docx";
     const documentType = getDocumentType(this.fileType);
+    this.closeRelay();
+    this.coedit = documentType === "word" && isCoeditSession(coedit) ? coedit : null;
     this.id = randomId();
     this.file = file;
     this.title = title;
@@ -383,6 +393,7 @@ export class EditorServer {
 
   handleDisconnect({ socket }: { socket: MockSocket }) {
     console.log("disconnect: ", socket);
+    this.closeRelay();
     this.socket = null;
   }
 
@@ -395,12 +406,114 @@ export class EditorServer {
     this.socket.server.emit("message", ...msg);
   }
 
+  private startRelayAuth(msg: Record<string, unknown>) {
+    if (!this.coedit) return;
+    if (!this.relay) {
+      this.relay = new CoeditRelay(this.coedit, (m) => void this.onRelayMessage(m));
+      this.relay.connect();
+    }
+    this.relay.send(msg);
+  }
+
+  private closeRelay() {
+    this.relay?.close();
+    this.relay = null;
+    this.relayOpened = false;
+    this.relayBuffer = [];
+  }
+
+  /** Relay answers: auth first (documentOpen follows it), then changes and locks from other editors. */
+  private async onRelayMessage(raw: unknown) {
+    const msg = raw as Record<string, unknown>;
+    if (!this.relay) return;
+    if (this.relayOpened) {
+      this.send(msg);
+      return;
+    }
+    if (msg.type !== "auth") {
+      this.relayBuffer.push(msg);
+      return;
+    }
+    if (msg.result !== 1) {
+      console.error("co-editing relay refused auth:", msg.error);
+      this.send(msg);
+      return;
+    }
+    this.send({ ...this.localAuthFields(), ...msg });
+    await this.sendDocumentOpen();
+    this.relayOpened = true;
+    for (const held of this.relayBuffer.splice(0)) this.send(held);
+  }
+
+  private localAuthFields() {
+    return {
+      type: "auth",
+      result: 1,
+      sessionId: this.sessionId,
+      participants: this.participants,
+      locks: [],
+      buildVersion: this.client.buildVersion || "9.3.0",
+      buildNumber: this.client.buildNumber || 9,
+      licenseType: 3,
+      editorType: 2,
+      mode: "edit",
+      permissions: {
+        comment: true,
+        chat: true,
+        download: true,
+        edit: true,
+        fillForms: false,
+        modifyFilter: true,
+        protect: true,
+        print: true,
+        review: /^(docx|docm)$/i.test(this.fileType),
+        copy: true,
+      },
+    };
+  }
+
+  private async sendDocumentOpen() {
+    try {
+      if (this.loadPromise) {
+        await this.loadPromise;
+      }
+      this.send({
+        type: "documentOpen",
+        data: {
+          type: "open",
+          status: "ok",
+          data: {
+            ...Object.fromEntries(this.urlsMap),
+          },
+        },
+      });
+    } catch (err) {
+      console.error(err);
+      // TODO: send error message
+      this.send({
+        type: "documentOpen",
+        data: {
+          type: "open",
+          status: "ok",
+          data: {
+            "Editor.bin": "",
+          },
+        },
+      });
+    }
+  }
+
   async handleMessage(msg: SocketMessage, ...args: unknown[]) {
     console.log("[ws] << ", msg, args);
 
     const { send, sessionId, participants, user, client } = this;
     const type =
       typeof msg === "object" && msg && "type" in msg ? msg.type : null;
+    if (this.coedit && typeof type === "string" && RELAY_COMMANDS.has(type)) {
+      if (type === "auth") this.startRelayAuth(msg as Record<string, unknown>);
+      else this.relay?.send(msg as Record<string, unknown>);
+      return;
+    }
     switch (type) {
       case "openDocument": {
         const command = msg.message || msg;

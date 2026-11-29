@@ -1353,6 +1353,7 @@ export default function EmbedPage() {
               await server.open(file, {
                 fileName: data.fileName,
                 fileType: data.fileType,
+                coedit: data.coedit,
               });
               openPhase("docsapi");
               await new Promise<void>((resolve, reject) => {
